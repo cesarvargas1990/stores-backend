@@ -6,7 +6,7 @@ const now = () => new Date().toISOString();
 const id = () => crypto.randomUUID();
 
 export class JsonStore {
-  constructor(file) { this.file = file; this.data = null; }
+  constructor(file) { this.file = file; this.data = null; this.writeQueue = Promise.resolve(); }
   async init(seed) {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     try { this.data = JSON.parse(await fs.readFile(this.file, 'utf8')); }
@@ -14,11 +14,31 @@ export class JsonStore {
     return this.data;
   }
   async save() {
-    const temp = `${this.file}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(this.data, null, 2));
-    await fs.rename(temp, this.file);
+    return this.exclusive(() => this.persist());
   }
-  async mutate(fn) { const result = await fn(this.data); await this.save(); return result; }
+  async persist() { const temp = `${this.file}.tmp`; const snapshot = JSON.stringify(this.data, null, 2); await fs.writeFile(temp, snapshot); await fs.rename(temp, this.file); }
+  async exclusive(fn) {
+    const operation = this.writeQueue.then(fn);
+    this.writeQueue = operation.catch(() => {});
+    return operation;
+  }
+  async mutate(fn) { return this.exclusive(async () => { const result = await fn(this.data); await this.persist(); return result; }); }
+  async setProductStock(storeId, productId, stock, expectedStock, createdBy) {
+    return this.exclusive(async () => {
+      const product = this.data.products.find(item => item.id === productId && item.storeId === storeId);
+      if (!product) { const error = new Error('Registro no encontrado.'); error.status = 404; throw error; }
+      const actual = product.stock ?? null;
+      if (expectedStock !== undefined && expectedStock !== actual) { const error = new Error('El stock cambió desde la última lectura.'); error.status = 409; error.stock = actual; throw error; }
+      const updatedAt = now();
+      if (stock === null) Object.assign(product, { stock: null, trackInventory: false, updatedAt });
+      else {
+        const quantity = stock - (actual ?? 0); const type = product.trackInventory === true ? 'adjustment' : 'initial';
+        Object.assign(product, { stock, trackInventory: true, updatedAt });
+        (this.data.inventoryMovements ||= []).unshift({ id: id(), storeId, productId, type, quantity, stockAfter: stock, note: 'Ajuste rápido desde grilla', reference: '', createdBy, createdAt: updatedAt });
+      }
+      await this.persist(); return product;
+    });
+  }
 }
 
 export { id, now };

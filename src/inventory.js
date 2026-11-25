@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
+export function inventoryFlags(input, current = {}) {
+  return {
+    visibleInStore: input.visibleInStore === undefined ? current.visibleInStore !== false : ['on', true].includes(input.visibleInStore),
+    trackInventory: input.trackInventory === undefined ? current.trackInventory === true : ['on', true].includes(input.trackInventory),
+  };
+}
+
 export function processJsonOrder(data, store, items, reference, customer = {}) {
   const totals = new Map();
   for (const item of items) totals.set(item.productId, (totals.get(item.productId) || 0) + item.quantity);

@@ -59,3 +59,21 @@ curl -X POST 'http://localhost:3030/storeadmin/api/public/orders' \
 La sección `/storeadmin/inventory` usa el alcance de tiendas del usuario administrador existente. Permite registrar entradas con cantidad positiva, ajustes con cantidad negativa, nota e historial por producto. La migración se aplica al iniciar PostgreSQL mediante `db/schema.sql`, o puede ejecutarse con `npm run db:migrate`.
 
 Para iniciar: configura `DATABASE_URL` y las variables de entorno habituales, ejecuta `npm install`, `npm run db:migrate` y `npm start`. En modo JSON, inicia con `npm start` sin `DATABASE_URL`; el archivo de datos no se modifica desde esta documentación.
+
+## Ajuste rápido de stock desde el panel
+
+`PATCH /storeadmin/api/products/:id/stock?storeId=UUID` requiere la misma sesión administrativa y permiso sobre la tienda que el resto de la API de administración; CORS permite `PATCH` y credenciales.
+
+```json
+{ "stock": 12, "expectedStock": 9 }
+```
+
+`stock` es obligatorio y debe ser un entero entre 0 y 1000000 o `null`. `expectedStock` es opcional y debe ser entero o `null`; si no coincide con el valor actual, responde `409 { "error": "...", "stock": actual }` sin cambios. Un entero activa `trackInventory` y registra un movimiento `initial` (si antes no se controlaba inventario) o `adjustment`; la cantidad es el nuevo stock menos el anterior, tomando `null` como cero. `null` desactiva el control y limpia el stock sin registrar movimiento. La respuesta `200` es el producto completo, en el mismo formato que `PATCH /storeadmin/api/products/:id`.
+
+El JSON fallback serializa todas las escrituras y usa un único archivo temporal por operación. PostgreSQL serializa `save`, pedidos y ajustes de stock en una cola del proceso; cada pedido bloquea productos en orden de ID estable, agrega cantidades repetidas y actualiza el cache en memoria tras confirmar la transacción, sin hacer `reload` posterior.
+
+El cuerpo HTTP tiene un máximo de 8 MiB. El pedido público acepta hasta 99 unidades por producto y se limita a 60 solicitudes por minuto por IP cuando la IP puede identificarse. Se usa `X-Real-IP` o el último valor de `X-Forwarded-For` solo si la conexión viene del proxy local; las conexiones loopback sin IP reenviada no comparten una cuota que pueda bloquear a todos los clientes. Para aplicar cuota individual detrás de Nginx, configura `proxy_set_header X-Real-IP $remote_addr;`. El origen CORS del storefront permite el dominio configurado y su variante con `www`, con mismo protocolo/puerto; otros orígenes no se aceptan en endpoints públicos.
+
+## Verificación local PostgreSQL
+
+Verificación realizada en una instancia aislada `postgres:16-alpine`: se creó la base desde `git show f757854:db/schema.sql`, se insertaron tienda/categoría/producto existentes y luego se aplicó `npm run db:migrate`. Se levantó el servidor contra esa base y se comprobó el default migrado (`visibleInStore=true`, `trackInventory=false`), el ajuste con control optimista, dos pedidos simultáneos sobre la última unidad (uno `200`, uno `409`), un pedido concurrente con `PATCH` de precio (ambos `200`, precio preservado y stock descontado), conflicto `expectedStock` (`409`) y preflight CORS desde `https://www.importacionesebc.store` (`204`). La instancia local se detuvo después de la prueba.
