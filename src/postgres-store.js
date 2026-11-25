@@ -91,7 +91,8 @@ export class PostgresStore {
       for (const change of changes) {
         const product = this.data.products.find(item => item.id === change.productId && item.storeId === store.id);
         if (change.updatedAt) {
-          if (product) { product.stock = change.stockAfter; product.updatedAt = change.updatedAt; }
+          // Delta relativo: conserva un ajuste del panel que esté en memoria pendiente de guardar.
+          if (product) { product.stock = Math.max(0, (product.stock ?? 0) - change.quantity); product.updatedAt = change.updatedAt; }
           (this.data.inventoryMovements ||= []).unshift({ id: change.movementId, storeId: store.id, productId: change.productId, type: 'sale', quantity: -change.quantity, stockAfter: change.stockAfter, note: change.note, reference, createdBy: null, createdAt: change.createdAt });
         }
         result.push({ productId: change.productId, quantity: change.quantity, stockAfter: change.stockAfter });
