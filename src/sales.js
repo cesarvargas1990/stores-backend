@@ -11,7 +11,7 @@ export function validateSaleInput(input) {
   if (typeof input.clientRequestId !== 'string' || !UUID_RE.test(input.clientRequestId)) throw new SalesError(400, 'clientRequestId debe ser un UUID.');
   const customer = input.customer || {};
   if (typeof customer !== 'object' || Array.isArray(customer)) throw new SalesError(400, 'customer debe ser un objeto.');
-  const customerId = input.customerId ?? null;
+  const customerId = customer.customerId ?? input.customerId ?? null;
   if (customerId !== null && (typeof customerId !== 'string' || !UUID_RE.test(customerId))) throw new SalesError(400, 'customerId debe ser un UUID.');
   const name = String(customer.name ?? '').trim();
   if (!customerId && (!name || name.length > 120)) throw new SalesError(400, 'El nombre del cliente es obligatorio (1 a 120 caracteres).');

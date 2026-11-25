@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inventoryFlags, processJsonOrder } from '../src/inventory.js';
-import { createJsonSale, filterJsonSales, voidJsonSale } from '../src/sales.js';
+import { createJsonSale, filterJsonSales, validateSaleInput, voidJsonSale } from '../src/sales.js';
 import { JsonStore } from '../src/store.js';
 import { createJsonCustomer, listJsonCustomers, patchJsonCustomer } from '../src/customers.js';
 
@@ -152,4 +152,10 @@ test('JSON POS stores an existing customer snapshot without changing it after cu
   patchJsonCustomer(data,'s',customer.id,{name:'Ana Editada'});
   assert.equal(sale.customer.name,'Ana Cliente');
   assert.throws(()=>createJsonSale(data,{id:'other'},{id:'seller-1'}, {...input,clientRequestId:'50000000-0000-4000-8000-000000000011'}),error=>error.status===404);
+});
+
+test('la venta acepta customerId dentro de customer, como lo envia la pantalla', () => {
+  const customerId = '50000000-0000-4000-8000-0000000000aa';
+  const parsed = validateSaleInput({ clientRequestId: '50000000-0000-4000-8000-0000000000ab', customer: { customerId, name: 'Ana' }, items: [{ productId: '50000000-0000-4000-8000-0000000000ac', quantity: 1, unitPrice: 10 }], paymentMethod: 'card' });
+  assert.equal(parsed.customerId, customerId);
 });

@@ -30,7 +30,7 @@ La API `/customers` también requiere sesión y permiso sobre la tienda; seller,
 
 `clientRequestId` debe ser UUID y es idempotente por tienda: repetirlo devuelve la venta original con `200`, sin volver a descontar inventario. Una venta nueva devuelve `201 {"sale": ...}`. Las cantidades válidas son 1–999, precios enteros entre 0 y 1.000.000.000, nombre 1–120 caracteres y máximo 100 líneas. Métodos admitidos: `cash`, `card`, `transfer`, `nequi`, `daviplata`; en efectivo `amountReceived` debe ser entero y cubrir el total. En otros métodos se fijan `amountReceived=total` y `change=0`. El total se calcula en servidor.
 
-`customer` conserva el modo libre actual (`{name,document?,phone?}`) y devuelve `{id:null,name,document,phone}`. Para una ficha guardada se envía `customerId` (UUID); el objeto `customer` puede omitirse, y el backend valida que la ficha pertenezca a la tienda y guarda una copia de su nombre, documento y teléfono en la venta. Si no existe o es de otra tienda, devuelve `404 {"error":"Cliente no encontrado."}` antes de guardar o descontar inventario. Editar después la ficha no modifica la copia histórica.
+`customer` conserva el modo libre actual (`{name,document?,phone?}`) y devuelve `{id:null,name,document,phone}`. Para una ficha guardada se envía `customer.customerId` (UUID; también se admite `customerId` en la raíz); el objeto `customer` puede omitirse, y el backend valida que la ficha pertenezca a la tienda y guarda una copia de su nombre, documento y teléfono en la venta. Si no existe o es de otra tienda, devuelve `404 {"error":"Cliente no encontrado."}` antes de guardar o descontar inventario. Editar después la ficha no modifica la copia histórica.
 
 ```json
 {
