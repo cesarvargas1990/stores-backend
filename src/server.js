@@ -9,6 +9,7 @@ import { PostgresStore } from './postgres-store.js';
 import { seed } from './seed.js';
 import { cleanText, cleanUrl, hashPassword, verifyPassword, safeEqual, slug as makeSlug } from './security.js';
 import { inventoryFlags, processJsonOrder } from './inventory.js';
+import { createJsonSale, filterJsonSales, SalesError, saleDateRange, validateSaleInput, voidJsonSale } from './sales.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3030);
@@ -21,6 +22,7 @@ const sessions = new Map();
 const MAX_BODY = 8 * 1024 * 1024;
 const publicOrderWindows = new Map();
 let lastOrderWindowCleanup = 0;
+const loginFailures = new Map();
 
 const html = (body) => `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Stores Admin</title><style>
 :root{font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#17233d;background:#f5f7fb;--navy:#071b3a;--red:#e74343;--line:#dfe5ee}*{box-sizing:border-box}body{margin:0}header{background:var(--navy);color:white;padding:20px 5vw;display:flex;justify-content:space-between;align-items:center}main{max-width:1280px;margin:auto;padding:32px 5vw}.layout{display:grid;grid-template-columns:210px 1fr;gap:28px}.side{background:white;border:1px solid var(--line);border-radius:18px;padding:14px;height:max-content}.side a{display:block;padding:11px 12px;color:#52617a;text-decoration:none;border-radius:10px}.side a:hover,.side a.active{background:#edf2ff;color:var(--navy);font-weight:800}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.card{background:white;border:1px solid var(--line);border-radius:18px;padding:20px}.card h2,.card h3{margin-top:0}.stat{font-size:34px;font-weight:900}.table-wrap{overflow:auto;background:white;border:1px solid var(--line);border-radius:18px}table{border-collapse:collapse;width:100%;min-width:700px}th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);vertical-align:middle}th{color:#61708a;font-size:12px;text-transform:uppercase;letter-spacing:.08em}button,.button{border:0;border-radius:10px;padding:10px 14px;background:var(--navy);color:white;font-weight:800;cursor:pointer;text-decoration:none;display:inline-block}button.danger{background:#b72f38}button.ghost{background:#eef2f8;color:var(--navy)}input,textarea,select{width:100%;border:1px solid #cbd5e1;border-radius:10px;padding:11px;margin:6px 0 14px;font:inherit}textarea{min-height:95px;resize:vertical}.actions{display:flex;gap:8px;flex-wrap:wrap}.flash{padding:12px 14px;border-radius:10px;background:#e6f7ec;color:#126233;margin-bottom:18px}.error{background:#fff0f0;color:#9d2020}.login{max-width:430px;margin:10vh auto}.muted{color:#66758e}.thumb{width:58px;height:46px;border-radius:8px;object-fit:cover;background:#eef2f8}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.full{grid-column:1/-1}@media(max-width:800px){.layout{grid-template-columns:1fr}.grid,.form-grid{grid-template-columns:1fr}main{padding:24px 4vw}}
@@ -30,14 +32,29 @@ function send(res, status, body, type = 'application/json; charset=utf-8', heade
 function redirect(res, location) { res.writeHead(302, { location }); res.end(); }
 function cookie(req, name) { return (req.headers.cookie || '').split(';').map(v => v.trim().split('=')).find(([key]) => key === name)?.[1]; }
 async function body(req) { let raw = '', bytes = 0; for await (const chunk of req) { bytes += Buffer.byteLength(chunk); if (bytes > MAX_BODY) { const error = new Error('El cuerpo supera el límite permitido.'); error.status = 413; throw error; } raw += chunk; } if (!raw) return {}; try { return JSON.parse(raw); } catch { const error = new Error('JSON inválido.'); error.status = 400; throw error; } }
-function userFor(req) { const token = cookie(req, 'stores_session'); return token ? sessions.get(token) : null; }
-function canAccess(user, storeId) { return user?.role === 'master' || user?.storeIds?.includes(storeId); }
+function userFor(req) {
+  const token = cookie(req, 'stores_session'); const snapshot = token && sessions.get(token); if (!snapshot) return null;
+  const current = db.data.users.find(user => user.id === snapshot.id);
+  if (!current || current.active === false || current.passwordHash !== snapshot.passwordHash || current.role !== snapshot.role) { sessions.delete(token); return null; }
+  return current;
+}
+function canAccess(user, storeId) { return user?.role === 'master' || (user?.role === 'store_admin' && user?.storeIds?.includes(storeId)); }
+function publicUser(user) { return { id: user.id, email: user.email, name: user.name || '', role: user.role, storeIds: user.storeIds || [] }; }
+function sellerView(user) { return { id: user.id, username: user.email, name: user.name || '', active: user.active !== false, createdAt: user.createdAt }; }
+function saleView(sale) { const { storeId, clientRequestId, ...result } = sale; return { ...result, items: (result.items || []).map(({ inventoryDeducted, ...item }) => item) }; }
 function normalizeOrigin(value) { try { return new URL(String(value || '')).origin.toLowerCase(); } catch { return ''; } }
 function trustedClientIp(req) {
   const remote = String(req.socket.remoteAddress || ''); const local = /^(::1$|(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))/.test(remote);
   if (local) { const forwarded = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',').at(-1).trim(); return forwarded && forwarded !== remote ? forwarded : null; }
   return remote;
 }
+function loginBlocked(ip, nowMs = Date.now()) {
+  if (!ip) return false;
+  const record = loginFailures.get(ip); if (!record) return false;
+  if (record.resetAt <= nowMs) { loginFailures.delete(ip); return false; }
+  return record.count >= 10;
+}
+function loginFailed(ip, nowMs = Date.now()) { if (!ip) return; const record = loginFailures.get(ip); if (!record || record.resetAt <= nowMs) loginFailures.set(ip,{count:1,resetAt:nowMs + 15 * 60_000}); else record.count++; }
 function equivalentStoreOrigin(origin, configured) {
   try { const a = new URL(origin), b = new URL(configured); const hostA = a.hostname.replace(/^www\./, ''), hostB = b.hostname.replace(/^www\./, ''); return hostA === hostB && a.protocol === b.protocol && a.port === b.port; } catch { return false; }
 }
@@ -332,12 +349,59 @@ function centralCatalogGridPage(user, stores, selectedId, notice = '') {
   return `${styles}${notice ? `<div class="flash">${text(notice)}</div>` : ''}${selector}<div class="catalog-section-title"><div><h2>Categorías</h2><p>Imágenes y clasificación de la tienda</p></div></div><div class="catalog-grid">${newCategory}${categoryCards || '<div class="catalog-empty">No hay categorías todavía.</div>'}</div><div class="catalog-section-title"><div><h2>Productos</h2><p>Precios, imágenes y disponibilidad</p></div></div><div class="catalog-grid">${newProduct}${productCards || '<div class="catalog-empty">No hay productos todavía.</div>'}</div>`;
 }
 
+async function handleSalesApi(req, res, parts, user) {
+  const params = new URL(req.url, 'http://localhost').searchParams;
+  const requestedStore = params.get('storeId');
+  if (!requestedStore) return send(res, 400, { error: 'storeId es obligatorio.' });
+  const store = findStore(requestedStore); if (!store || !store.active) return send(res, 404, { error: 'Tienda no encontrada.' });
+  const managersOnly = parts[2] === 'sellers';
+  if (managersOnly && user.role === 'seller') return send(res,403,{error:'Solo store_admin o master puede administrar vendedores.'});
+  if (user.role === 'seller' ? !user.storeIds?.includes(store.id) : !canAccess(user,store.id)) return send(res,403,{error:'No tienes permiso para esta tienda.'});
+  try {
+    if (parts[2] === 'sales' && parts.length === 4 && parts[3] === 'products' && req.method === 'GET') {
+      return send(res,200,db.data.products.filter(product=>product.storeId===store.id&&product.active&&product.available).map(product=>({id:product.id,name:product.name,sku:product.sku||'',brand:brandForProduct(product,db.data.categories),categoryId:product.categoryId,categoryName:db.data.categories.find(category=>category.id===product.categoryId)?.name||'',price:Math.round(Number(product.price)||0),imageUrl:product.imageUrl||'',gallery:product.gallery||[],trackInventory:product.trackInventory===true,stock:product.stock??null,visibleInStore:product.visibleInStore!==false})));
+    }
+    if (parts[2] === 'sales' && parts.length === 3 && req.method === 'GET') {
+      const result = db.listSales ? await db.listSales(store,user,Object.fromEntries(params.entries())) : filterJsonSales(db.data,store,user,Object.fromEntries(params.entries()));
+      return send(res,200,result);
+    }
+    if (parts[2] === 'sales' && parts.length === 3 && req.method === 'POST') {
+      const input = await body(req); validateSaleInput(input);
+      const result = db.createSale ? await db.createSale(store,user,input) : await db.mutate(data=>createJsonSale(data,store,user,input));
+      return send(res,result.replay?200:201,{sale:saleView(result.sale)});
+    }
+    if (parts[2] === 'sales' && parts.length === 5 && parts[4] === 'void' && req.method === 'POST') {
+      if (user.role === 'seller') return send(res,403,{error:'Los vendedores no pueden anular ventas.'});
+      const input = await body(req); const reason=String(input.reason??'').trim(); if (reason.length<3||reason.length>300) return send(res,400,{error:'reason es obligatorio (3 a 300 caracteres).'});
+      const sale = db.voidSale ? await db.voidSale(store,parts[3],user,reason) : await db.mutate(data=>voidJsonSale(data,store,parts[3],user,reason));
+      return send(res,200,{sale:saleView(sale)});
+    }
+    if (parts[2] === 'sellers' && parts.length === 3 && req.method === 'GET') {
+      return send(res,200,db.data.users.filter(candidate=>candidate.role==='seller'&&candidate.storeIds?.includes(store.id)).sort((a,b)=>String(a.name).localeCompare(String(b.name),'es')).map(sellerView));
+    }
+    if (parts[2] === 'sellers' && parts.length === 3 && req.method === 'POST') {
+      const input = await body(req); const name=String(input.name??'').trim(), username=String(input.username??'').trim().toLowerCase(), password=String(input.password??'');
+      if (!name||name.length>120||username.length<3||username.length>80||!/^[a-z0-9._@-]+$/.test(username)||password.length<8) return send(res,400,{error:'Nombre, username (3 a 80; a-z, 0-9, ., _, @, -) y contraseña (mínimo 8) inválidos.'});
+      const seller=await db.mutate(data=>{if(data.users.some(candidate=>candidate.email.toLowerCase()===username))throw new SalesError(409,'El username ya está registrado.');const created={id:id(),email:username,passwordHash:hashPassword(password),name,active:true,role:'seller',storeIds:[store.id],createdAt:now(),updatedAt:now()};data.users.push(created);return created;});
+      return send(res,201,sellerView(seller));
+    }
+    if (parts[2] === 'sellers' && parts.length === 4 && req.method === 'PATCH') {
+      const input=await body(req); if (!Object.keys(input).length||Object.keys(input).some(key=>!['name','password','active'].includes(key))) return send(res,400,{error:'Solo se permiten name, password y active.'});
+      const updated=await db.mutate(data=>{const current=data.users.find(candidate=>candidate.id===parts[3]&&candidate.role==='seller'&&candidate.storeIds?.includes(store.id));if(!current)throw new SalesError(404,'Vendedor no encontrado.');if(input.name!==undefined){const name=String(input.name).trim();if(!name||name.length>120)throw new SalesError(400,'name debe tener entre 1 y 120 caracteres.');current.name=name;}let invalidate=false;if(input.password!==undefined){if(typeof input.password!=='string'||input.password.length<8)throw new SalesError(400,'password debe tener al menos 8 caracteres.');current.passwordHash=hashPassword(input.password);invalidate=true;}if(input.active!==undefined){if(typeof input.active!=='boolean')throw new SalesError(400,'active debe ser booleano.');current.active=input.active;invalidate ||= !input.active;}current.updatedAt=now();return {seller:current,invalidate};});
+      if(updated.invalidate)for(const [token,snapshot] of sessions)if(snapshot.id===updated.seller.id)sessions.delete(token);
+      return send(res,200,sellerView(updated.seller));
+    }
+    return send(res,404,{error:'Ruta de ventas no encontrada.'});
+  } catch(error) { return send(res,error.status||500,{error:error.message,...(error.items?{items:error.items}:{}),...(error.status===409&&'stock'in error?{stock:error.stock}:{})}); }
+}
+
 async function handleApi(req, res, pathname) {
   const origin = req.headers.origin;
   const normalizedOrigin = normalizeOrigin(origin);
   const adminOrigins = new Set(['https://cesarvargas.tech', 'https://www.cesarvargas.tech']);
   const strictStoreOriginPath = pathname.startsWith('/storeadmin/api/public/');
-  const allowedOrigin = normalizedOrigin && (strictStoreOriginPath ? db.data.stores.some(store => equivalentStoreOrigin(normalizedOrigin, store.origin)) : (adminOrigins.has(normalizedOrigin) || db.data.stores.some(store => equivalentStoreOrigin(normalizedOrigin, store.origin))));
+  const localPosOrigins = process.env.NODE_ENV !== 'production' && ['http://localhost:5173','http://127.0.0.1:5173'].includes(normalizedOrigin);
+  const allowedOrigin = normalizedOrigin && (strictStoreOriginPath ? db.data.stores.some(store => equivalentStoreOrigin(normalizedOrigin, store.origin)) : (localPosOrigins || adminOrigins.has(normalizedOrigin) || db.data.stores.some(store => equivalentStoreOrigin(normalizedOrigin, store.origin))));
   if (origin && !allowedOrigin) return send(res, 403, { error: 'Origen no autorizado.' });
   if (origin && allowedOrigin) { res.setHeader('access-control-allow-origin', origin); res.setHeader('access-control-allow-credentials', 'true'); res.setHeader('vary', 'Origin'); }
   if (req.method === 'OPTIONS') {
@@ -346,12 +410,18 @@ async function handleApi(req, res, pathname) {
   }
   const parts = pathname.split('/').filter(Boolean);
   if (pathname === '/storeadmin/api/session' && req.method === 'POST') {
-    const input = await body(req); const user = db.data.users.find(u => u.email === String(input.email || '').toLowerCase());
-    if (!user || !verifyPassword(input.password || '', user.passwordHash)) return send(res, 401, { error: 'Correo o contraseña incorrectos.' });
-    const token = crypto.randomBytes(32).toString('hex'); sessions.set(token, user); return send(res, 200, { user: { id: user.id, email: user.email, role: user.role } }, 'application/json; charset=utf-8', { 'set-cookie': sessionCookie(token) });
+    const input = await body(req); const identity=String(input.email||'').trim().toLowerCase(); const ip=trustedClientIp(req)||`login:${identity}`; if(loginBlocked(ip))return send(res,429,{error:'Demasiados intentos de inicio de sesión. Intenta en 15 minutos.'});
+    const user=db.data.users.find(candidate=>candidate.email.toLowerCase()===identity);
+    if (!user || user.active===false || !verifyPassword(input.password || '', user.passwordHash)) { loginFailed(ip); return send(res, 401, { error: 'Correo/usuario o contraseña incorrectos.' }); }
+    if(ip)loginFailures.delete(ip);
+    const token = crypto.randomBytes(32).toString('hex'); sessions.set(token, {id:user.id,passwordHash:user.passwordHash,role:user.role}); return send(res, 200, { user: publicUser(user) }, 'application/json; charset=utf-8', { 'set-cookie': sessionCookie(token) });
   }
-  if (pathname === '/storeadmin/api/session' && req.method === 'GET') { const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' }); return send(res, 200, { user: { id: user.id, email: user.email, role: user.role } }); }
+  if (pathname === '/storeadmin/api/session' && req.method === 'GET') { const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' }); return send(res, 200, { user: publicUser(user) }); }
   if (pathname === '/storeadmin/api/session' && req.method === 'DELETE') { sessions.delete(cookie(req, 'stores_session')); return send(res, 200, { ok: true }, 'application/json; charset=utf-8', { 'set-cookie': 'stores_session=; Max-Age=0; Path=/' }); }
+  const requestUser=userFor(req);
+  if(requestUser?.role==='seller'&&parts[2]!=='sales')return send(res,403,{error:'El rol seller solo puede usar sesión y endpoints de ventas.'});
+  if(parts[2]==='sales'||parts[2]==='sellers') { if(!requestUser)return send(res,401,{error:'Autenticación requerida.'}); return handleSalesApi(req,res,parts,requestUser); }
+  if(requestUser?.role==='seller')return send(res,403,{error:'El rol seller solo puede usar sesión y endpoints de ventas.'});
   if (req.method === 'POST' && parts[2] === 'uploads') {
     const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' });
     const input = await body(req); const match = String(input.dataUrl || '').match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
@@ -398,7 +468,8 @@ async function handleApi(req, res, pathname) {
     if (!safeEqual(key, store.apiKey) && !sameStoreOrigin && requestHost !== storeHost) return send(res, 401, { error: 'Clave API inválida.' });
     return send(res, 200, publicCatalog(store), 'application/json; charset=utf-8', storeCorsHeaders(store, origin));
   }
-  const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' });
+  const user = requestUser; if (!user) return send(res, 401, { error: 'Autenticación requerida.' });
+  if(parts[2]==='users')return send(res,403,{error:'No se permite administrar usuarios mediante esta API.'});
   const requestedStore = new URL(req.url, 'http://localhost').searchParams.get('storeId') || parts[3];
   const storeId = findStore(requestedStore)?.id || requestedStore;
   if (storeId && !canAccess(user, storeId)) return send(res, 403, { error: 'No tienes permiso para esta tienda.' });
@@ -433,9 +504,10 @@ async function handleApi(req, res, pathname) {
 
 async function handleAdmin(req, res, pathname) {
   const query = new URL(req.url, 'http://localhost');
-  if (pathname === '/storeadmin/login' && req.method === 'POST') { const input = await formBody(req); const user = db.data.users.find(u => u.email === String(input.email || '').toLowerCase()); if (!user || !verifyPassword(input.password || '', user.passwordHash)) return send(res, 401, loginPage('Correo o contraseña incorrectos.'), 'text/html; charset=utf-8'); const token = crypto.randomBytes(32).toString('hex'); sessions.set(token, user); return send(res, 302, '', 'text/plain', { location: '/storeadmin/', 'set-cookie': sessionCookie(token) }); }
+  if (pathname === '/storeadmin/login' && req.method === 'POST') { const input = await formBody(req); const user = db.data.users.find(u => u.email === String(input.email || '').toLowerCase()); if (!user || user.active===false || !verifyPassword(input.password || '', user.passwordHash)) return send(res, 401, loginPage('Correo o contraseña incorrectos.'), 'text/html; charset=utf-8'); const token = crypto.randomBytes(32).toString('hex'); sessions.set(token, {id:user.id,passwordHash:user.passwordHash,role:user.role}); return send(res, 302, '', 'text/plain', { location: '/storeadmin/', 'set-cookie': sessionCookie(token) }); }
   if (pathname === '/storeadmin/logout') { const token = cookie(req, 'stores_session'); sessions.delete(token); return send(res, 302, '', 'text/plain', { location: '/storeadmin/login', 'set-cookie': 'stores_session=; Max-Age=0; Path=/' }); }
   const user = userFor(req); if (!user) return pathname === '/storeadmin/login' ? send(res, 200, loginPage(), 'text/html; charset=utf-8') : redirect(res, '/storeadmin/login');
+  if(user.role==='seller')return send(res,403,'El rol vendedor no tiene acceso al panel administrativo.','text/plain; charset=utf-8');
   if (pathname === '/storeadmin/' || pathname === '/storeadmin') { const accessible = db.data.stores.filter(s => canAccess(user, s.id)); return send(res, 200, shell(user, 'dashboard', 'Resumen', `<div class="grid"><div class="card"><h3>Tiendas</h3><div class="stat">${accessible.length}</div></div><div class="card"><h3>Productos activos</h3><div class="stat">${db.data.products.filter(p => accessible.some(s=>s.id===p.storeId) && p.active).length}</div></div><div class="card"><h3>Categorías activas</h3><div class="stat">${db.data.categories.filter(c => accessible.some(s=>s.id===c.storeId) && c.active).length}</div></div></div><br><div class="card"><h2>Acceso seguro</h2><p class="muted">La API verifica la sesión, el alcance de la tienda y el origen autorizado. Las claves no se exponen a usuarios de otras tiendas.</p></div>`), 'text/html; charset=utf-8'); }
   if (pathname === '/storeadmin/stores/new') { if (user.role !== 'master') return send(res, 403, 'Solo el usuario master puede crear tiendas.', 'text/plain; charset=utf-8'); return send(res, 200, shell(user, 'stores', 'Nueva tienda', storeAdminForm()), 'text/html; charset=utf-8'); }
   if (pathname === '/storeadmin/stores' && req.method === 'POST') {
@@ -444,7 +516,8 @@ async function handleAdmin(req, res, pathname) {
     const email = cleanText(input.adminEmail, 200).toLowerCase(); const password = String(input.adminPassword || '');
     if (!name || !origin || !storeSlug || !email || password.length < 8) return send(res, 400, shell(user, 'stores', 'Nueva tienda', storeAdminForm(input, 'Completa nombre, slug, origen, correo y una contraseña de mínimo 8 caracteres.')), 'text/html; charset=utf-8');
     if (db.data.stores.some(store => store.slug === storeSlug || store.origin === origin)) return send(res, 409, shell(user, 'stores', 'Nueva tienda', storeAdminForm(input, 'El slug o el origen ya están registrados.')), 'text/html; charset=utf-8');
-    let admin = db.data.users.find(candidate => candidate.email === email);
+    let admin = db.data.users.find(candidate => candidate.email.toLowerCase() === email);
+    if(admin?.role==='seller')return send(res,409,shell(user,'stores','Nueva tienda',storeAdminForm(input,'Ese correo pertenece a un vendedor. Usa otro correo para el administrador de tienda.')),'text/html; charset=utf-8');
     if (admin && admin.role === 'master') return send(res, 409, shell(user, 'stores', 'Nueva tienda', storeAdminForm(input, 'Ese correo pertenece al usuario master. Usa otro correo para el administrador de tienda.')), 'text/html; charset=utf-8');
     const createdAt = now(); const storeId = id(); const store = { id: storeId, name, slug: storeSlug, origin, apiKey: crypto.randomBytes(32).toString('hex'), active: true, createdAt, updatedAt: createdAt };
     if (!admin) { admin = { id: id(), email, passwordHash: hashPassword(password), role: 'store_admin', storeIds: [], createdAt }; db.data.users.push(admin); }
@@ -521,6 +594,9 @@ const server = http.createServer(async (req, res) => {
 await fs.mkdir(uploadDir, { recursive: true });
 await db.init(seed);
 if (db instanceof JsonStore) {
+  let jsonUserDefaultsChanged=false;
+  for(const user of db.data.users){if(user.name===undefined){user.name='';jsonUserDefaultsChanged=true;}if(user.active===undefined){user.active=true;jsonUserDefaultsChanged=true;}}
+  db.data.sales ||= []; db.data.saleSequences ||= {};
   const hadBrands = Array.isArray(db.data.brands);
   db.data.brands ||= [];
   let brandsChanged = !hadBrands;
@@ -534,6 +610,6 @@ if (db instanceof JsonStore) {
     knownBrands.add(key);
     brandsChanged = true;
   }
-  if (brandsChanged) await db.save();
+  if (brandsChanged||jsonUserDefaultsChanged) await db.save();
 }
 server.listen(port, () => console.log(`Stores Admin escuchando en http://localhost:${port}/storeadmin/`));

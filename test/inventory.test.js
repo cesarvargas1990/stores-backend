@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inventoryFlags, processJsonOrder } from '../src/inventory.js';
+import { createJsonSale, filterJsonSales, voidJsonSale } from '../src/sales.js';
 import { JsonStore } from '../src/store.js';
 
 const fixture = () => ({ inventoryMovements: [], products: [
@@ -68,4 +69,47 @@ test('JSON writes share one queue and persist the latest state safely', async ()
   await Promise.all([first, second]);
   assert.deepEqual(JSON.parse(await fs.readFile(filename, 'utf8')).products.map(item => item.id), ['one', 'two']);
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+const saleProduct = (id, trackInventory, stock) => ({ id, storeId: 's', name: `Product ${id}`, sku: id, imageUrl: '', price: 20, active: true, available: true, visibleInStore: false, trackInventory, stock });
+const validSale = (clientRequestId, productId = '40000000-0000-4000-8000-000000000001') => ({ clientRequestId, customer: { name: 'Cliente', document: 'CC-1' }, items: [{ productId, quantity: 1, unitPrice: 15 }], paymentMethod: 'cash', amountReceived: 20 });
+
+test('JSON POS records snapshots, decrements stock once, and is idempotent', () => {
+  const data = { products: [saleProduct('40000000-0000-4000-8000-000000000001', true, 1)], categories: [], users: [], inventoryMovements: [] };
+  const store = { id: 's' }, seller = { id: 'seller-1', name: 'Vendedora' }, input = validSale('50000000-0000-4000-8000-000000000001');
+  const first = createJsonSale(data, store, seller, input, '2026-02-01T04:30:00.000Z');
+  const replay = createJsonSale(data, store, seller, input, '2026-02-01T04:31:00.000Z');
+  assert.equal(first.sale.number, 'V-000001'); assert.equal(first.sale.total, 15); assert.equal(first.sale.items[0].listPrice, 20);
+  assert.equal(first.sale.status, 'completed'); assert.equal(replay.replay, true); assert.equal(replay.sale.id, first.sale.id);
+  assert.equal(data.products[0].stock, 0); assert.equal(data.saleSequences.s, 1);
+  assert.equal(data.inventoryMovements[0].reference, 'V-000001'); assert.equal(data.inventoryMovements[0].createdBy, seller.id);
+});
+
+test('JSON POS stock shortage fails before saving or incrementing the receipt counter', () => {
+  const data = { products: [saleProduct('40000000-0000-4000-8000-000000000001', true, 0)], categories: [], users: [] };
+  assert.throws(() => createJsonSale(data, { id: 's' }, { id: 'seller' }, validSale('50000000-0000-4000-8000-000000000002')), error => error.status === 409 && error.items[0].available === 0);
+  assert.deepEqual(data.sales, []); assert.deepEqual(data.saleSequences, {});
+});
+
+test('voided sale returns only stock deducted at sale and cannot be voided twice', () => {
+  const tracked = saleProduct('40000000-0000-4000-8000-000000000001', true, 1); const untracked = saleProduct('40000000-0000-4000-8000-000000000002', false, null); const nowUntracked=saleProduct('40000000-0000-4000-8000-000000000003',true,2);
+  const data = { products: [tracked,untracked,nowUntracked], categories: [], users: [], inventoryMovements: [] }; const seller = { id: 'seller-1', name: 'Vendedora' };
+  const input = validSale('50000000-0000-4000-8000-000000000003'); input.items.push({ productId: untracked.id, quantity: 3, unitPrice: 5 },{productId:nowUntracked.id,quantity:1,unitPrice:10}); input.amountReceived=40;
+  const { sale } = createJsonSale(data,{id:'s'},seller,input,'2026-02-01T04:30:00.000Z'); nowUntracked.trackInventory=false;
+  const voided = voidJsonSale(data,{id:'s'},sale.id,{id:'manager',name:'Admin'},'Devolución solicitada','2026-02-02T01:00:00.000Z');
+  assert.equal(voided.status,'voided'); assert.equal(voided.voidReason,'Devolución solicitada'); assert.equal(tracked.stock,1); assert.equal(untracked.stock,null); assert.equal(nowUntracked.stock,1);
+  assert.equal(data.inventoryMovements.length,3); assert.equal(data.inventoryMovements[0].type,'return'); assert.equal(data.inventoryMovements[0].reference,sale.number); assert.equal(data.inventoryMovements[0].createdBy,'manager');
+  assert.throws(()=>voidJsonSale(data,{id:'s'},sale.id,{id:'manager'},'otra razón'),error=>error.status===409);
+});
+
+test('sales summaries exclude voided sales and use inclusive America/Bogota dates', () => {
+  const completed={id:'sale-1',storeId:'s',number:'V-000001',createdAt:'2026-02-01T04:30:00.000Z',seller:{id:'seller-1',name:'Vendedora'},customer:{name:'Ana',document:'CC-1'},items:[{quantity:2}],total:30,paymentMethod:'cash',status:'completed'};
+  const voided={...completed,id:'sale-2',number:'V-000002',createdAt:'2026-02-01T05:30:00.000Z',seller:{id:'seller-2',name:'Otro'},status:'voided'};
+  const data={sales:[completed,voided],users:[{id:'seller-1',name:'Vendedora',role:'seller',active:true,storeIds:['s']}]};
+  const result=filterJsonSales(data,{id:'s'},{id:'manager',role:'store_admin'},{from:'2026-01-31',to:'2026-01-31'});
+  assert.equal(result.total,1); assert.equal(result.sales[0].id,'sale-1'); assert.equal(result.summary.count,1); assert.equal(result.summary.totalAmount,30); assert.equal(result.summary.units,2); assert.equal(result.summary.voidedCount,0);
+  const all=filterJsonSales(data,{id:'s'},{id:'manager',role:'store_admin'},{from:'2026-01-31',to:'2026-02-01'});
+  assert.equal(all.total,2); assert.equal(all.summary.voidedCount,1); assert.equal(all.summary.voidedAmount,30);
+  const seller=filterJsonSales(data,{id:'s'},{id:'seller-1',role:'seller',name:'Vendedora'},{from:'2026-01-31',to:'2026-02-01',sellerId:'other'});
+  assert.equal(seller.total,1); assert.equal(seller.sales[0].id,'sale-1');
 });
