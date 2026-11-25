@@ -1,15 +1,20 @@
 import crypto from 'node:crypto';
+import { customerSaleSnapshot } from './customers.js';
+import { SalesError } from './sales-error.js';
 
 const PAYMENT_METHODS = new Set(['cash', 'card', 'transfer', 'nequi', 'daviplata']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export class SalesError extends Error { constructor(status, message, extra = {}) { super(message); this.status = status; Object.assign(this, extra); } }
+export { SalesError } from './sales-error.js';
 
 export function validateSaleInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new SalesError(400, 'El cuerpo de venta debe ser un objeto.');
   if (typeof input.clientRequestId !== 'string' || !UUID_RE.test(input.clientRequestId)) throw new SalesError(400, 'clientRequestId debe ser un UUID.');
-  const customer = input.customer;
-  const name = String(customer?.name ?? '').trim();
-  if (!customer || typeof customer !== 'object' || Array.isArray(customer) || !name || name.length > 120) throw new SalesError(400, 'El nombre del cliente es obligatorio (1 a 120 caracteres).');
+  const customer = input.customer || {};
+  if (typeof customer !== 'object' || Array.isArray(customer)) throw new SalesError(400, 'customer debe ser un objeto.');
+  const customerId = input.customerId ?? null;
+  if (customerId !== null && (typeof customerId !== 'string' || !UUID_RE.test(customerId))) throw new SalesError(400, 'customerId debe ser un UUID.');
+  const name = String(customer.name ?? '').trim();
+  if (!customerId && (!name || name.length > 120)) throw new SalesError(400, 'El nombre del cliente es obligatorio (1 a 120 caracteres).');
   if (!PAYMENT_METHODS.has(input.paymentMethod)) throw new SalesError(400, 'Método de pago inválido.');
   if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 100) throw new SalesError(400, 'La venta debe incluir entre 1 y 100 productos.');
   const items = input.items.map(item => {
@@ -25,7 +30,7 @@ export function validateSaleInput(input) {
     amountReceived = input.amountReceived; change = amountReceived - total;
   }
   return {
-    clientRequestId: input.clientRequestId.toLowerCase(), customer: { name, document: String(customer.document ?? '').trim().slice(0, 80), phone: String(customer.phone ?? '').trim().slice(0, 40) },
+    clientRequestId: input.clientRequestId.toLowerCase(), customerId, customer: { id: null, name, document: String(customer.document ?? '').trim().slice(0, 80), phone: String(customer.phone ?? '').trim().slice(0, 40) },
     items, total, paymentMethod: input.paymentMethod, amountReceived, change,
     paymentReference: String(input.paymentReference ?? '').trim().slice(0, 120), notes: String(input.notes ?? '').trim().slice(0, 1000),
   };
@@ -41,6 +46,7 @@ export function createJsonSale(data, store, seller, rawInput, timestamp = new Da
   data.sales ||= []; data.saleSequences ||= {};
   const previous = data.sales.find(sale => sale.storeId === store.id && sale.clientRequestId === input.clientRequestId);
   if (previous) return { sale: previous, replay: true };
+  input.customer = input.customerId ? customerSaleSnapshot(data, store.id, input.customerId) : input.customer;
   const quantities = new Map(); for (const item of input.items) quantities.set(item.productId, (quantities.get(item.productId) || 0) + item.quantity);
   const productMap = new Map(data.products.filter(product => product.storeId === store.id && quantities.has(product.id)).map(product => [product.id, product]));
   const missing = [...quantities.keys()].filter(id => { const product = productMap.get(id); return !product || !product.active || !product.available; });
@@ -113,5 +119,5 @@ export function filterJsonSales(data, store, user, query) {
     units += sale.items.reduce((sum, item) => sum + item.quantity, 0);
   }
   const sellers = user.role === 'seller' ? [{ id: user.id, name: user.name || user.email }] : data.users.filter(candidate => candidate.role === 'seller' && candidate.active !== false && candidate.storeIds?.includes(store.id)).map(candidate => ({ id: candidate.id, name: candidate.name || candidate.email })).sort((a, b) => a.name.localeCompare(b.name, 'es'));
-  return { sales: selected.map(({ storeId, clientRequestId, ...sale }) => ({ ...sale, status: sale.status || 'completed', items: sale.items.map(({ inventoryDeducted, ...item }) => item) })), total: matches.length, page, pageSize, summary: { count: completed.length, totalAmount: completed.reduce((sum, sale) => sum + sale.total, 0), units, byPaymentMethod: [...byPayment.values()], byDay: [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)), bySeller: [...bySeller.values()].sort((a, b) => a.name.localeCompare(b.name, 'es')), voidedCount: voided.length, voidedAmount: voided.reduce((sum, sale) => sum + sale.total, 0) }, sellers };
+  return { sales: selected.map(({ storeId, clientRequestId, ...sale }) => ({ ...sale, customer: { id: sale.customer?.id ?? null, name: sale.customer?.name || '', document: sale.customer?.document || '', phone: sale.customer?.phone || '' }, status: sale.status || 'completed', items: sale.items.map(({ inventoryDeducted, ...item }) => item) })), total: matches.length, page, pageSize, summary: { count: completed.length, totalAmount: completed.reduce((sum, sale) => sum + sale.total, 0), units, byPaymentMethod: [...byPayment.values()], byDay: [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)), bySeller: [...bySeller.values()].sort((a, b) => a.name.localeCompare(b.name, 'es')), voidedCount: voided.length, voidedAmount: voided.reduce((sum, sale) => sum + sale.total, 0) }, sellers };
 }

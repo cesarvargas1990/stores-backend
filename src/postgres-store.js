@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import pg from 'pg';
 import crypto from 'node:crypto';
 import { SalesError, productLine, saleDateRange, validateSaleInput } from './sales.js';
+import { customerMatches, customerView, duplicateCustomerError, normalizedCustomerInput } from './customers.js';
 
 const { Pool } = pg;
 const schemaUrl = new URL('../db/schema.sql', import.meta.url);
@@ -110,6 +111,51 @@ export class PostgresStore {
     } catch (error) { if (!committed) await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     });
   }
+  async listCustomers(storeId, query = {}) {
+    const page = Math.max(1, Math.floor(Number(query.page) || 1));
+    const pageSize = Math.min(50, Math.max(1, Math.floor(Number(query.pageSize) || 20)));
+    const rows = (await this.pool.query('SELECT id,store_id AS "storeId",name,document_type AS "documentType",document,phone,email,address,notes,created_at AS "createdAt",updated_at AS "updatedAt" FROM customers WHERE store_id=$1', [storeId])).rows;
+    const matches = rows.filter(customer => !query.q || customerMatches(customer,query.q));
+    matches.sort((a,b) => a.name.localeCompare(b.name,'es') || a.id.localeCompare(b.id));
+    return { customers: matches.slice((page - 1) * pageSize,page * pageSize).map(customerView), total: matches.length, page, pageSize };
+  }
+  async createCustomer(storeId, input) {
+    const fields = normalizedCustomerInput(input);
+    const client = await this.pool.connect(); let committed = false;
+    try {
+      await client.query('BEGIN');
+      const row = (await client.query('INSERT INTO customers(id,store_id,name,document_type,document,phone,email,address,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,name,document_type AS "documentType",document,phone,email,address,notes,created_at AS "createdAt",updated_at AS "updatedAt"', [crypto.randomUUID(),storeId,fields.name,fields.documentType,fields.document,fields.phone,fields.email,fields.address,fields.notes])).rows[0];
+      await client.query('COMMIT'); committed=true; return customerView(row);
+    } catch (error) {
+      if (!committed) await client.query('ROLLBACK');
+      if (duplicateCustomerError(error)) {
+        const duplicate = await this.pool.query("SELECT id,name,document_type AS \"documentType\",document,phone,email,address,notes,created_at AS \"createdAt\",updated_at AS \"updatedAt\" FROM customers WHERE store_id=$1 AND lower(regexp_replace(btrim(document), '[.[:space:]-]', '', 'g'))=lower(regexp_replace(btrim($2), '[.[:space:]-]', '', 'g')) LIMIT 1", [storeId,fields.document]);
+        throw new SalesError(409,'Ya existe un cliente con ese documento.',{customer:duplicate.rows[0]?customerView(duplicate.rows[0]):null});
+      }
+      throw error;
+    } finally { client.release(); }
+  }
+  async patchCustomer(storeId, customerId, input) {
+    const fields = normalizedCustomerInput(input,true);
+    if (!Object.keys(fields).length) throw new SalesError(400,'Envía al menos un campo para actualizar.');
+    const client = await this.pool.connect(); let committed = false;
+    try {
+      await client.query('BEGIN');
+      const assignments=[]; const params=[customerId,storeId];
+      const columns={name:'name',documentType:'document_type',document:'document',phone:'phone',email:'email',address:'address',notes:'notes'};
+      for(const [key,value] of Object.entries(fields)){params.push(value);assignments.push(`${columns[key]}=$${params.length}`);}
+      const row=(await client.query(`UPDATE customers SET ${assignments.join(',')},updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING id,name,document_type AS "documentType",document,phone,email,address,notes,created_at AS "createdAt",updated_at AS "updatedAt"`,params)).rows[0];
+      if(!row)throw new SalesError(404,'Cliente no encontrado.');
+      await client.query('COMMIT');committed=true;return customerView(row);
+    }catch(error){
+      if(!committed)await client.query('ROLLBACK');
+      if(duplicateCustomerError(error)){
+        const duplicate=await this.pool.query("SELECT id,name,document_type AS \"documentType\",document,phone,email,address,notes,created_at AS \"createdAt\",updated_at AS \"updatedAt\" FROM customers WHERE store_id=$1 AND lower(regexp_replace(btrim(document), '[.[:space:]-]', '', 'g'))=lower(regexp_replace(btrim($2), '[.[:space:]-]', '', 'g')) AND id<>$3 LIMIT 1",[storeId,fields.document,customerId]);
+        throw new SalesError(409,'Ya existe un cliente con ese documento.',{customer:duplicate.rows[0]?customerView(duplicate.rows[0]):null});
+      }
+      throw error;
+    }finally{client.release();}
+  }
   async createSale(store, seller, rawInput) {
     return this.exclusive(async () => {
       const input = validateSaleInput(rawInput); const client = await this.pool.connect(); let committed = false;
@@ -118,6 +164,12 @@ export class PostgresStore {
         await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`${store.id}:${input.clientRequestId}`]);
         const existing = (await client.query('SELECT id FROM sales WHERE store_id=$1 AND client_request_id=$2', [store.id,input.clientRequestId])).rows[0];
         if (existing) { const sale = await this.loadSale(client, existing.id); await client.query('COMMIT'); committed = true; return { sale, replay: true }; }
+        let saleCustomer = input.customer;
+        if (input.customerId) {
+          const row = (await client.query('SELECT id,name,document,phone FROM customers WHERE id=$1 AND store_id=$2 FOR SHARE', [input.customerId,store.id])).rows[0];
+          if (!row) throw new SalesError(404, 'Cliente no encontrado.');
+          saleCustomer = { id: row.id, name: row.name, document: row.document || '', phone: row.phone || '' };
+        }
         const quantities = new Map(); for (const item of input.items) quantities.set(item.productId, (quantities.get(item.productId) || 0) + item.quantity);
         const productIds = [...quantities.keys()].sort();
         const rows = (await client.query('SELECT id,name,sku,image_url AS "imageUrl",price,stock,track_inventory AS "trackInventory",active,available FROM products WHERE store_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE', [store.id,productIds])).rows;
@@ -131,7 +183,7 @@ export class PostgresStore {
         const nextNumber = sequenceRow.last_number + 1; const number = `V-${String(nextNumber).padStart(6,'0')}`;
         await client.query('UPDATE sale_sequences SET last_number=$1 WHERE store_id=$2', [nextNumber,store.id]);
         const saleId = crypto.randomUUID();
-        const inserted = (await client.query('INSERT INTO sales(id,store_id,number,client_request_id,seller_id,seller_name,customer_name,customer_document,customer_phone,total,payment_method,amount_received,change_amount,payment_reference,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING created_at AS "createdAt"', [saleId,store.id,number,input.clientRequestId,seller.id,seller.name || seller.email || 'Vendedor',input.customer.name,input.customer.document,input.customer.phone,input.total,input.paymentMethod,input.amountReceived,input.change,input.paymentReference,input.notes])).rows[0];
+        const inserted = (await client.query('INSERT INTO sales(id,store_id,number,client_request_id,seller_id,seller_name,customer_id,customer_name,customer_document,customer_phone,total,payment_method,amount_received,change_amount,payment_reference,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING created_at AS "createdAt"', [saleId,store.id,number,input.clientRequestId,seller.id,seller.name || seller.email || 'Vendedor',saleCustomer.id,saleCustomer.name,saleCustomer.document,saleCustomer.phone,input.total,input.paymentMethod,input.amountReceived,input.change,input.paymentReference,input.notes])).rows[0];
         const lines = input.items.map(item => ({ ...productLine(byId.get(item.productId), item), inventoryDeducted: byId.get(item.productId).trackInventory === true }));
         for (const [index,line] of lines.entries()) await client.query('INSERT INTO sale_items(id,sale_id,product_id,item_index,name,sku,image_url,quantity,unit_price,list_price,subtotal,inventory_deducted) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)', [crypto.randomUUID(),saleId,line.productId,index,line.name,line.sku,line.imageUrl,line.quantity,line.unitPrice,line.listPrice,line.subtotal,line.inventoryDeducted]);
         const movements = [];
@@ -148,14 +200,14 @@ export class PostgresStore {
           if (product) { product.stock = change.stockAfter; product.updatedAt = change.updatedAt; }
           (this.data.inventoryMovements ||= []).unshift({ id: change.movementId, storeId: store.id, productId: change.productId, type: 'sale', quantity: -change.quantity, stockAfter: change.stockAfter, note: `Venta ${number}`, reference: number, createdBy: seller.id, createdAt: change.createdAt });
         }
-        return { sale: { id: saleId, number, createdAt: inserted.createdAt.toISOString(), seller: { id: seller.id, name: seller.name || seller.email || 'Vendedor' }, customer: input.customer, items: lines.map(({inventoryDeducted,...line})=>line), total: input.total, paymentMethod: input.paymentMethod, amountReceived: input.amountReceived, change: input.change, paymentReference: input.paymentReference, notes: input.notes, status: 'completed', voidedAt: null, voidedBy: null, voidReason: '' }, replay: false };
+        return { sale: { id: saleId, number, createdAt: inserted.createdAt.toISOString(), seller: { id: seller.id, name: seller.name || seller.email || 'Vendedor' }, customer: saleCustomer, items: lines.map(({inventoryDeducted,...line})=>line), total: input.total, paymentMethod: input.paymentMethod, amountReceived: input.amountReceived, change: input.change, paymentReference: input.paymentReference, notes: input.notes, status: 'completed', voidedAt: null, voidedBy: null, voidReason: '' }, replay: false };
       } catch (error) { if (!committed) await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     });
   }
   async loadSale(client, saleId) {
-    const row = (await client.query('SELECT id,number,created_at AS "createdAt",seller_id AS "sellerId",seller_name AS "sellerName",customer_name AS "customerName",customer_document AS "customerDocument",customer_phone AS "customerPhone",total,payment_method AS "paymentMethod",amount_received AS "amountReceived",change_amount AS "change",payment_reference AS "paymentReference",notes,status,voided_at AS "voidedAt",voided_by_id AS "voidedById",voided_by_name AS "voidedByName",void_reason AS "voidReason" FROM sales WHERE id=$1', [saleId])).rows[0];
+    const row = (await client.query('SELECT id,number,created_at AS "createdAt",seller_id AS "sellerId",seller_name AS "sellerName",customer_id AS "customerId",customer_name AS "customerName",customer_document AS "customerDocument",customer_phone AS "customerPhone",total,payment_method AS "paymentMethod",amount_received AS "amountReceived",change_amount AS "change",payment_reference AS "paymentReference",notes,status,voided_at AS "voidedAt",voided_by_id AS "voidedById",voided_by_name AS "voidedByName",void_reason AS "voidReason" FROM sales WHERE id=$1', [saleId])).rows[0];
     const items = (await client.query('SELECT product_id AS "productId",name,sku,image_url AS "imageUrl",quantity,unit_price AS "unitPrice",list_price AS "listPrice",subtotal,inventory_deducted AS "inventoryDeducted" FROM sale_items WHERE sale_id=$1 ORDER BY item_index', [saleId])).rows.map(item => ({ ...item, unitPrice: Number(item.unitPrice), listPrice: Number(item.listPrice), subtotal: Number(item.subtotal) }));
-    return { id: row.id, number: row.number, createdAt: row.createdAt.toISOString(), seller: { id: row.sellerId, name: row.sellerName }, customer: { name: row.customerName, document: row.customerDocument, phone: row.customerPhone }, items: items.map(({inventoryDeducted,...item})=>item), total: Number(row.total), paymentMethod: row.paymentMethod, amountReceived: Number(row.amountReceived), change: Number(row.change), paymentReference: row.paymentReference, notes: row.notes, status: row.status, voidedAt: row.voidedAt?.toISOString() || null, voidedBy: row.voidedById ? { id: row.voidedById, name: row.voidedByName } : null, voidReason: row.voidReason };
+    return { id: row.id, number: row.number, createdAt: row.createdAt.toISOString(), seller: { id: row.sellerId, name: row.sellerName }, customer: { id: row.customerId || null, name: row.customerName, document: row.customerDocument, phone: row.customerPhone }, items: items.map(({inventoryDeducted,...item})=>item), total: Number(row.total), paymentMethod: row.paymentMethod, amountReceived: Number(row.amountReceived), change: Number(row.change), paymentReference: row.paymentReference, notes: row.notes, status: row.status, voidedAt: row.voidedAt?.toISOString() || null, voidedBy: row.voidedById ? { id: row.voidedById, name: row.voidedByName } : null, voidReason: row.voidReason };
   }
   async listSales(store, user, query) {
     const { from, to } = saleDateRange(query.from, query.to); const page = Math.max(1, Math.floor(Number(query.page) || 1)); const pageSize = Math.min(100, Math.max(1, Math.floor(Number(query.pageSize) || 25)));

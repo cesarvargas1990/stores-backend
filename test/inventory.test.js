@@ -6,6 +6,7 @@ import path from 'node:path';
 import { inventoryFlags, processJsonOrder } from '../src/inventory.js';
 import { createJsonSale, filterJsonSales, voidJsonSale } from '../src/sales.js';
 import { JsonStore } from '../src/store.js';
+import { createJsonCustomer, listJsonCustomers, patchJsonCustomer } from '../src/customers.js';
 
 const fixture = () => ({ inventoryMovements: [], products: [
   { id: 'limited', storeId: 's', active: true, available: true, visibleInStore: true, trackInventory: true, stock: 3 },
@@ -112,4 +113,43 @@ test('sales summaries exclude voided sales and use inclusive America/Bogota date
   assert.equal(all.total,2); assert.equal(all.summary.voidedCount,1); assert.equal(all.summary.voidedAmount,30);
   const seller=filterJsonSales(data,{id:'s'},{id:'seller-1',role:'seller',name:'Vendedora'},{from:'2026-01-31',to:'2026-02-01',sellerId:'other'});
   assert.equal(seller.total,1); assert.equal(seller.sales[0].id,'sale-1');
+});
+
+test('JSON customers search accents and normalized document/phone, isolate stores, and reject duplicates', () => {
+  const data={customers:[]};
+  const customer=createJsonCustomer(data,'s',{name:'José Álvarez',documentType:'cc',document:'1.234-567',phone:'300 555-0123',email:'jose@example.test'});
+  assert.equal(customer.documentType,'CC');
+  assert.equal(listJsonCustomers(data,'s',{q:'jose alvarez'}).total,1);
+  assert.equal(listJsonCustomers(data,'s',{q:'1234567'}).total,1);
+  assert.equal(listJsonCustomers(data,'s',{q:'3005550123'}).total,1);
+  assert.equal(listJsonCustomers(data,'other',{}).total,0);
+  assert.throws(()=>createJsonCustomer(data,'s',{name:'Duplicado',document:'123 4567'}),error=>error.status===409&&error.customer.id===customer.id);
+  assert.equal(createJsonCustomer(data,'other',{name:'Otra tienda',document:'1234567'}).name,'Otra tienda');
+  const updated=patchJsonCustomer(data,'s',customer.id,{name:'María Álvarez'});
+  assert.equal(updated.name,'María Álvarez');
+});
+
+test('JSON adapter serializes concurrent duplicate customer inserts', async () => {
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'customers-json-'));
+  const adapter=new JsonStore(path.join(directory,'store.json'));adapter.data={customers:[]};
+  const outcomes=await Promise.allSettled([
+    adapter.mutate(data=>createJsonCustomer(data,'s',{name:'Cliente 1',document:'99-888'})),
+    adapter.mutate(data=>createJsonCustomer(data,'s',{name:'Cliente 2',document:'99888'})),
+  ]);
+  assert.equal(outcomes.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(outcomes.filter(result=>result.status==='rejected'&&result.reason.status===409).length,1);
+  assert.equal(JSON.parse(await fs.readFile(adapter.file,'utf8')).customers.length,1);
+  await fs.rm(directory,{recursive:true,force:true});
+});
+
+test('JSON POS stores an existing customer snapshot without changing it after customer edit', () => {
+  const productId='40000000-0000-4000-8000-000000000001';
+  const customer={id:'30000000-0000-4000-8000-000000000001',storeId:'s',name:'Ana Cliente',documentType:'CC',document:'1234',phone:'3001234567'};
+  const data={customers:[customer],products:[saleProduct(productId,false,null)],categories:[],users:[],inventoryMovements:[]};
+  const input=validSale('50000000-0000-4000-8000-000000000010');delete input.customer;input.customerId=customer.id;
+  const {sale}=createJsonSale(data,{id:'s'},{id:'seller-1',name:'Vendedora'},input);
+  assert.deepEqual(sale.customer,{id:customer.id,name:'Ana Cliente',document:'1234',phone:'3001234567'});
+  patchJsonCustomer(data,'s',customer.id,{name:'Ana Editada'});
+  assert.equal(sale.customer.name,'Ana Cliente');
+  assert.throws(()=>createJsonSale(data,{id:'other'},{id:'seller-1'}, {...input,clientRequestId:'50000000-0000-4000-8000-000000000011'}),error=>error.status===404);
 });

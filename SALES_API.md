@@ -4,6 +4,8 @@ Base API: `/storeadmin/api`. Las rutas requieren cookie de sesión con `credenti
 
 Roles: `seller` puede consultar productos y crear/listar sus propias ventas; `store_admin` y `master` pueden gestionar vendedores, consultar todas las ventas y anularlas. Las ventas conservan snapshots, por lo que el historial no depende de que siga existiendo el usuario o producto relacionado.
 
+La API `/customers` también requiere sesión y permiso sobre la tienda; seller, store_admin y master autorizados pueden consultar y mantener clientes. No existe endpoint público de clientes ni los datos de cliente se agregan al catálogo público. En PostgreSQL las filas se consultan directamente y no se cargan al estado en memoria del servidor.
+
 ## Productos disponibles para caja
 
 `GET /sales/products?storeId=importaciones-ebc` devuelve productos activos y disponibles, incluidos productos ocultos en la tienda web:
@@ -27,6 +29,8 @@ Roles: `seller` puede consultar productos y crear/listar sus propias ventas; `st
 ```
 
 `clientRequestId` debe ser UUID y es idempotente por tienda: repetirlo devuelve la venta original con `200`, sin volver a descontar inventario. Una venta nueva devuelve `201 {"sale": ...}`. Las cantidades válidas son 1–999, precios enteros entre 0 y 1.000.000.000, nombre 1–120 caracteres y máximo 100 líneas. Métodos admitidos: `cash`, `card`, `transfer`, `nequi`, `daviplata`; en efectivo `amountReceived` debe ser entero y cubrir el total. En otros métodos se fijan `amountReceived=total` y `change=0`. El total se calcula en servidor.
+
+`customer` conserva el modo libre actual (`{name,document?,phone?}`) y devuelve `{id:null,name,document,phone}`. Para una ficha guardada se envía `customerId` (UUID); el objeto `customer` puede omitirse, y el backend valida que la ficha pertenezca a la tienda y guarda una copia de su nombre, documento y teléfono en la venta. Si no existe o es de otra tienda, devuelve `404 {"error":"Cliente no encontrado."}` antes de guardar o descontar inventario. Editar después la ficha no modifica la copia histórica.
 
 ```json
 {
@@ -72,6 +76,25 @@ Solo administradores de tienda y `master`:
 - `POST /sellers?storeId=...` recibe `{name,username,password}` y devuelve `201` con el vendedor. Username de 3–80 caracteres, minúsculas `[a-z0-9._@-]`, contraseña mínima 8; colisión responde `409`.
 - `PATCH /sellers/:id?storeId=...` recibe opcionalmente `{name,password,active}` y devuelve el vendedor actualizado. Cambio de contraseña o desactivación invalida las sesiones previas.
 
+## Clientes guardados
+
+Todas las rutas requieren sesión y el acceso correspondiente a `storeId`; seller está permitido. Los datos quedan aislados por tienda.
+
+- `GET /customers?storeId=...&q=...&page=1&pageSize=20` devuelve `{customers:[customer],total,page,pageSize}` en orden de nombre; `pageSize` máximo 50. `q` busca subcadenas en nombre, documento y teléfono sin distinguir mayúsculas ni tildes; en documento y teléfono ignora puntos, espacios y guiones.
+- `POST /customers?storeId=...` recibe `{name,documentType?,document?,phone?,email?,address?,notes?}` y devuelve `201 {customer}`. Nombre obligatorio de 1–120 caracteres; tipos de documento aceptados: `CC`, `NIT`, `CE`, `PA`, `TI` o `''`; documento hasta 40, teléfono 40, correo 160, dirección 200 y notas 500 caracteres. El email, si no está vacío, debe tener formato válido.
+- `PATCH /customers/:id?storeId=...` recibe campos parciales de la ficha y devuelve `200 {customer}`. No hay eliminación; ficha inexistente responde `404`.
+
+Una ficha tiene `{id,name,documentType,document,phone,email,address,notes,createdAt,updatedAt}`. Un documento no vacío es único por tienda, comparado sin puntos, espacios, guiones ni diferencia de mayúsculas; documentos vacíos pueden repetirse. Colisión en creación o edición responde `409 {"error":"Ya existe un cliente con ese documento.","customer":<ficha existente>}`. PostgreSQL aplica un índice único parcial para mantener esta regla incluso ante escrituras concurrentes; tabla `customers` y `sales.customer_id` no tienen claves foráneas a tablas reconstruidas por el guardado administrativo.
+
+Ejemplo de búsqueda y creación:
+
+```sh
+curl -b /tmp/pos-cookie "$API/customers?storeId=importaciones-ebc&q=jose%20alvarez"
+curl -b /tmp/pos-cookie -H 'Content-Type: application/json' \
+  -d '{"name":"José Álvarez","documentType":"CC","document":"1.234-567","phone":"300 555-0123"}' \
+  "$API/customers?storeId=importaciones-ebc"
+```
+
 ## Ejemplos curl
 
 ```sh
@@ -82,6 +105,8 @@ curl -b /tmp/pos-cookie "$API/sales/products?storeId=importaciones-ebc"
 curl -b /tmp/pos-cookie -H 'Content-Type: application/json' -d '{"clientRequestId":"60000000-0000-4000-8000-000000000001","customer":{"name":"Cliente"},"items":[{"productId":"40000000-0000-4000-8000-000000000001","quantity":1,"unitPrice":25000}],"paymentMethod":"cash","amountReceived":25000}' \
   "$API/sales?storeId=importaciones-ebc"
 curl -b /tmp/pos-cookie "$API/sales?storeId=importaciones-ebc&status=all"
+curl -b /tmp/pos-cookie -H 'Content-Type: application/json' -d '{"reason":"Devolución solicitada por el cliente"}' \
+  "$API/sales/SALE_UUID/void?storeId=importaciones-ebc"
 ```
 
 ## Desarrollo local con JSON

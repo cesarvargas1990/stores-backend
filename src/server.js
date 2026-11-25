@@ -10,6 +10,7 @@ import { seed } from './seed.js';
 import { cleanText, cleanUrl, hashPassword, verifyPassword, safeEqual, slug as makeSlug } from './security.js';
 import { inventoryFlags, processJsonOrder } from './inventory.js';
 import { createJsonSale, filterJsonSales, SalesError, saleDateRange, validateSaleInput, voidJsonSale } from './sales.js';
+import { createJsonCustomer, listJsonCustomers, patchJsonCustomer } from './customers.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3030);
@@ -41,7 +42,7 @@ function userFor(req) {
 function canAccess(user, storeId) { return user?.role === 'master' || (user?.role === 'store_admin' && user?.storeIds?.includes(storeId)); }
 function publicUser(user) { return { id: user.id, email: user.email, name: user.name || '', role: user.role, storeIds: user.storeIds || [] }; }
 function sellerView(user) { return { id: user.id, username: user.email, name: user.name || '', active: user.active !== false, createdAt: user.createdAt }; }
-function saleView(sale) { const { storeId, clientRequestId, ...result } = sale; return { ...result, items: (result.items || []).map(({ inventoryDeducted, ...item }) => item) }; }
+function saleView(sale) { const { storeId, clientRequestId, ...result } = sale; return { ...result, customer: { id: sale.customer?.id ?? null, name: sale.customer?.name || '', document: sale.customer?.document || '', phone: sale.customer?.phone || '' }, items: (result.items || []).map(({ inventoryDeducted, ...item }) => item) }; }
 function normalizeOrigin(value) { try { return new URL(String(value || '')).origin.toLowerCase(); } catch { return ''; } }
 function trustedClientIp(req) {
   const remote = String(req.socket.remoteAddress || ''); const local = /^(::1$|(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))/.test(remote);
@@ -395,6 +396,33 @@ async function handleSalesApi(req, res, parts, user) {
   } catch(error) { return send(res,error.status||500,{error:error.message,...(error.items?{items:error.items}:{}),...(error.status===409&&'stock'in error?{stock:error.stock}:{})}); }
 }
 
+async function handleCustomersApi(req,res,parts,user) {
+  const params=new URL(req.url,'http://localhost').searchParams;
+  const requestedStore=params.get('storeId');
+  if(!requestedStore)return send(res,400,{error:'storeId es obligatorio.'});
+  const store=findStore(requestedStore);
+  if(!store||!store.active)return send(res,404,{error:'Tienda no encontrada.'});
+  if(user.role==='seller'?!user.storeIds?.includes(store.id):!canAccess(user,store.id))return send(res,403,{error:'No tienes permiso para esta tienda.'});
+  try {
+    if(parts.length===3&&req.method==='GET'){
+      const query=Object.fromEntries(params.entries());
+      const result=db.listCustomers?await db.listCustomers(store.id,query):listJsonCustomers(db.data,store.id,query);
+      return send(res,200,result);
+    }
+    if(parts.length===3&&req.method==='POST'){
+      const input=await body(req);
+      const customer=db.createCustomer?await db.createCustomer(store.id,input):await db.mutate(data=>createJsonCustomer(data,store.id,input));
+      return send(res,201,{customer});
+    }
+    if(parts.length===4&&req.method==='PATCH'){
+      const input=await body(req);
+      const customer=db.patchCustomer?await db.patchCustomer(store.id,parts[3],input):await db.mutate(data=>patchJsonCustomer(data,store.id,parts[3],input));
+      return send(res,200,{customer});
+    }
+    return send(res,404,{error:'Ruta de clientes no encontrada.'});
+  }catch(error){return send(res,error.status||500,{error:error.message,...(error.customer?{customer:error.customer}:{}),...(error.items?{items:error.items}:{})});}
+}
+
 async function handleApi(req, res, pathname) {
   const origin = req.headers.origin;
   const normalizedOrigin = normalizeOrigin(origin);
@@ -419,8 +447,9 @@ async function handleApi(req, res, pathname) {
   if (pathname === '/storeadmin/api/session' && req.method === 'GET') { const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' }); return send(res, 200, { user: publicUser(user) }); }
   if (pathname === '/storeadmin/api/session' && req.method === 'DELETE') { sessions.delete(cookie(req, 'stores_session')); return send(res, 200, { ok: true }, 'application/json; charset=utf-8', { 'set-cookie': 'stores_session=; Max-Age=0; Path=/' }); }
   const requestUser=userFor(req);
-  if(requestUser?.role==='seller'&&parts[2]!=='sales')return send(res,403,{error:'El rol seller solo puede usar sesión y endpoints de ventas.'});
+  if(requestUser?.role==='seller'&&parts[2]!=='sales'&&parts[2]!=='customers')return send(res,403,{error:'El rol seller solo puede usar sesión y endpoints de ventas.'});
   if(parts[2]==='sales'||parts[2]==='sellers') { if(!requestUser)return send(res,401,{error:'Autenticación requerida.'}); return handleSalesApi(req,res,parts,requestUser); }
+  if(parts[2]==='customers') { if(!requestUser)return send(res,401,{error:'Autenticación requerida.'}); return handleCustomersApi(req,res,parts,requestUser); }
   if(requestUser?.role==='seller')return send(res,403,{error:'El rol seller solo puede usar sesión y endpoints de ventas.'});
   if (req.method === 'POST' && parts[2] === 'uploads') {
     const user = userFor(req); if (!user) return send(res, 401, { error: 'Autenticación requerida.' });
@@ -596,7 +625,7 @@ await db.init(seed);
 if (db instanceof JsonStore) {
   let jsonUserDefaultsChanged=false;
   for(const user of db.data.users){if(user.name===undefined){user.name='';jsonUserDefaultsChanged=true;}if(user.active===undefined){user.active=true;jsonUserDefaultsChanged=true;}}
-  db.data.sales ||= []; db.data.saleSequences ||= {};
+  db.data.sales ||= []; db.data.saleSequences ||= {}; db.data.customers ||= [];
   const hadBrands = Array.isArray(db.data.brands);
   db.data.brands ||= [];
   let brandsChanged = !hadBrands;

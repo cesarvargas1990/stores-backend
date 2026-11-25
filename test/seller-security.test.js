@@ -25,6 +25,16 @@ test('seller session can use POS routes and is denied across existing admin rout
   const sessionData=await login.json(); assert.equal(sessionData.user.role,'seller'); assert.deepEqual(sessionData.user.storeIds,[store.id]); assert.equal('apiKey' in sessionData.user,false);
   const cookie=login.headers.get('set-cookie').split(';')[0]; const request=(route,options={})=>fetch(`${base}${route}`,{...options,headers:{cookie,...options.headers}});
   const products=await request(`/sales/products?storeId=${store.slug}`); assert.equal(products.status,200); assert.ok(Array.isArray(await products.json()));
+  const customerResponse=await request(`/customers?storeId=${store.id}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'José Álvarez',documentType:'CC',document:'1.234-567',phone:'300 555-0123'})});
+  assert.equal(customerResponse.status,201);const savedCustomer=(await customerResponse.json()).customer;
+  assert.equal((await request(`/customers?storeId=${store.id}&q=jose%20alvarez`)).status,200);
+  const customerSearch=await request(`/customers?storeId=${store.id}&q=1234567`);assert.equal((await customerSearch.json()).total,1);
+  const customerDuplicate=await request(`/customers?storeId=${store.id}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'Duplicado',document:'123 4567'})});assert.equal(customerDuplicate.status,409);
+  assert.equal((await request(`/customers?storeId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`)).status,404);
+  const productId=initial.products[0].id;
+  const saleResponse=await request(`/sales?storeId=${store.id}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({clientRequestId:'50000000-0000-4000-8000-000000000021',customerId:savedCustomer.id,items:[{productId,quantity:1,unitPrice:15000}],paymentMethod:'cash',amountReceived:15000})});
+  assert.equal(saleResponse.status,201);const savedSale=(await saleResponse.json()).sale;assert.deepEqual(savedSale.customer,{id:savedCustomer.id,name:'José Álvarez',document:'1.234-567',phone:'300 555-0123'});
+  const publicCatalog=await fetch(`${base}/public/catalog?key=${encodeURIComponent(store.apiKey)}`,{headers:{origin:store.origin}});assert.equal(publicCatalog.status,200);assert.equal('customers' in await publicCatalog.json(),false);
   const sales=await request(`/sales?storeId=${store.id}`); assert.equal(sales.status,200);
   const forbidden=[
     ['/stores',{}],['/products?storeId='+store.id,{}],['/settings?storeId='+store.id,{}],['/sellers?storeId='+store.id,{}],

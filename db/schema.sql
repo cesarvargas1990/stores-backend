@@ -17,6 +17,15 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS track_inventory boolean NOT NULL D
 CREATE TABLE IF NOT EXISTS inventory_movements (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), store_id uuid NOT NULL REFERENCES stores(id) ON DELETE CASCADE, product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE, type text NOT NULL CHECK (type IN ('initial','purchase','adjustment','sale','return')), quantity integer NOT NULL, stock_after integer NOT NULL, note text NOT NULL DEFAULT '', reference text NOT NULL DEFAULT '', created_by uuid REFERENCES users(id) ON DELETE SET NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS inventory_movements_product_created_idx ON inventory_movements(product_id, created_at DESC);
 -- POS records deliberately have no foreign keys to stores, users, or products because saveSnapshot truncates those tables.
+CREATE TABLE IF NOT EXISTS customers (id uuid PRIMARY KEY, store_id uuid NOT NULL, name text NOT NULL, document_type text NOT NULL DEFAULT '', document text NOT NULL DEFAULT '', phone text NOT NULL DEFAULT '', email text NOT NULL DEFAULT '', address text NOT NULL DEFAULT '', notes text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS document_type text NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS document text NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS email text NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS address text NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS notes text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS customers_store_name_idx ON customers(store_id, lower(name));
+CREATE UNIQUE INDEX IF NOT EXISTS customers_store_document_normalized_uidx ON customers(store_id, lower(regexp_replace(btrim(document), '[.[:space:]-]', '', 'g'))) WHERE btrim(document) <> '';
 CREATE TABLE IF NOT EXISTS sale_sequences (store_id uuid PRIMARY KEY, last_number integer NOT NULL DEFAULT 0 CHECK (last_number >= 0));
 CREATE TABLE IF NOT EXISTS sales (id uuid PRIMARY KEY, store_id uuid NOT NULL, number text NOT NULL, client_request_id uuid NOT NULL, seller_id uuid NOT NULL, seller_name text NOT NULL, customer_name text NOT NULL, customer_document text NOT NULL DEFAULT '', customer_phone text NOT NULL DEFAULT '', total bigint NOT NULL CHECK (total >= 0), payment_method text NOT NULL CHECK (payment_method IN ('cash','card','transfer','nequi','daviplata')), amount_received bigint NOT NULL CHECK (amount_received >= 0), change_amount bigint NOT NULL CHECK (change_amount >= 0), payment_reference text NOT NULL DEFAULT '', notes text NOT NULL DEFAULT '', status text NOT NULL DEFAULT 'completed' CHECK (status IN ('completed','voided')), voided_at timestamptz, voided_by_id uuid, voided_by_name text NOT NULL DEFAULT '', void_reason text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(store_id, number), UNIQUE(store_id, client_request_id));
 ALTER TABLE sales ALTER COLUMN total TYPE bigint USING total::bigint;
@@ -27,6 +36,7 @@ ALTER TABLE sales ADD COLUMN IF NOT EXISTS voided_at timestamptz;
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS voided_by_id uuid;
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS voided_by_name text NOT NULL DEFAULT '';
 ALTER TABLE sales ADD COLUMN IF NOT EXISTS void_reason text NOT NULL DEFAULT '';
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_id uuid;
 ALTER TABLE sales DROP CONSTRAINT IF EXISTS sales_status_check;
 ALTER TABLE sales ADD CONSTRAINT sales_status_check CHECK (status IN ('completed','voided'));
 CREATE INDEX IF NOT EXISTS sales_store_created_idx ON sales(store_id, created_at DESC);
